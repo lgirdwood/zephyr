@@ -7,6 +7,13 @@ set(BINTOOLS gnu)
 
 
 zephyr_get(LLVM_TOOLCHAIN_PATH)
+if(NOT LLVM_TOOLCHAIN_PATH)
+  get_filename_component(_sof_llvm_auto_prefix "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+  if(EXISTS "${_sof_llvm_auto_prefix}/bin/clang")
+    set(LLVM_TOOLCHAIN_PATH "${_sof_llvm_auto_prefix}" CACHE PATH "Path to SOF LLVM toolchain")
+  endif()
+  unset(_sof_llvm_auto_prefix)
+endif()
 if(LLVM_TOOLCHAIN_PATH)
   set(TOOLCHAIN_HOME ${LLVM_TOOLCHAIN_PATH}/bin/)
 endif()

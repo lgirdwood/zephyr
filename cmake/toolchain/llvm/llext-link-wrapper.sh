@@ -41,9 +41,9 @@ for arg in "$@"; do
       [[ -n "$section" ]] && \
         "$OBJCOPY" --set-section-flags "$section=alloc,contents,load,data" "$arg" 2>/dev/null || true
     done < <("$READELF" -SW "$arg" 2>/dev/null | \
-        grep -E '\.rodata\.|_log_const|\.module[^_]|\.exported_sym' | \
+        grep -E '\.rodata\.|_log_const|\.module[^_]|\.exported_sym|\.literal' | \
         grep -v '\.rela\.' | grep -v '\.debug' | \
-        grep ' A ' | grep -v ' W' | \
+        grep -E ' A | AX ' | grep -v ' W' | \
         sed 's/.*\] //' | awk '{print $1}')
   fi
   ARGS+=("$arg")

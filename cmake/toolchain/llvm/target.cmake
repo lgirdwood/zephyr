@@ -155,16 +155,81 @@ elseif("${ARCH}" STREQUAL "xtensa")
     list(APPEND TOOLCHAIN_LD_FLAGS -B${TOOLCHAIN_HOME})
   endif()
 
-  # Use the GNU ld from the Zephyr SDK toolchain matching this core (the SDK
-  # root is fixed for this build host; the per-core toolchain dir/prefix is
-  # derived from XTENSA_TOOLCHAIN_TARGET so tgl/cavs25, ace15, etc. each get
-  # their own ld).
-  set(_xtensa_sdk_ld "/home/lrg/zephyr-sdk-1.0.1/gnu/xtensa-${XTENSA_TOOLCHAIN_TARGET}_zephyr-elf/bin/xtensa-${XTENSA_TOOLCHAIN_TARGET}_zephyr-elf-ld")
+  # Use the GNU ld from the Zephyr SDK toolchain matching this core.
+  # Resolve SDK install directory dynamically from ZEPHYR_SDK_INSTALL_DIR,
+  # ZEPHYR_TOOLCHAIN_PATH (FindZephyr-sdk), standard SDK install locations, or PATH;
+  # per-core prefix comes from XTENSA_TOOLCHAIN_TARGET.
+  set(_xtensa_ld_name "xtensa-${XTENSA_TOOLCHAIN_TARGET}_zephyr-elf-ld")
+  set(_xtensa_sdk_sub "gnu/xtensa-${XTENSA_TOOLCHAIN_TARGET}_zephyr-elf/bin")
+  set(_zephyr_sdk_dir "")
+  if(DEFINED ENV{ZEPHYR_SDK_INSTALL_DIR} AND EXISTS "$ENV{ZEPHYR_SDK_INSTALL_DIR}/${_xtensa_sdk_sub}/${_xtensa_ld_name}")
+    set(_zephyr_sdk_dir "$ENV{ZEPHYR_SDK_INSTALL_DIR}")
+  elseif(DEFINED ZEPHYR_SDK_INSTALL_DIR AND EXISTS "${ZEPHYR_SDK_INSTALL_DIR}/${_xtensa_sdk_sub}/${_xtensa_ld_name}")
+    set(_zephyr_sdk_dir "${ZEPHYR_SDK_INSTALL_DIR}")
+  elseif(DEFINED ZEPHYR_TOOLCHAIN_PATH AND EXISTS "${ZEPHYR_TOOLCHAIN_PATH}/${_xtensa_sdk_sub}/${_xtensa_ld_name}")
+    set(_zephyr_sdk_dir "${ZEPHYR_TOOLCHAIN_PATH}")
+  else()
+    file(GLOB _sdk_candidates LIST_DIRECTORIES true
+      "$ENV{HOME}/zephyr-sdk-*"
+      "/opt/zephyr-sdk-*"
+      "/usr/local/zephyr-sdk-*"
+    )
+    list(SORT _sdk_candidates COMPARE NATURAL ORDER DESCENDING)
+    foreach(_cand IN LISTS _sdk_candidates)
+      if(EXISTS "${_cand}/${_xtensa_sdk_sub}/${_xtensa_ld_name}")
+        set(_zephyr_sdk_dir "${_cand}")
+        break()
+      endif()
+    endforeach()
+    unset(_sdk_candidates)
+  endif()
+
+  if(_zephyr_sdk_dir)
+    set(_xtensa_sdk_bin "${_zephyr_sdk_dir}/${_xtensa_sdk_sub}")
+    set(_xtensa_sdk_ld "${_xtensa_sdk_bin}/${_xtensa_ld_name}")
+  else()
+    find_program(_xtensa_sdk_ld NAMES "${_xtensa_ld_name}")
+    if(_xtensa_sdk_ld)
+      get_filename_component(_xtensa_sdk_bin "${_xtensa_sdk_ld}" DIRECTORY)
+    endif()
+  endif()
+
+  if(NOT _xtensa_sdk_ld OR NOT EXISTS "${_xtensa_sdk_ld}")
+    message(FATAL_ERROR
+      "Xtensa LLVM: could not find ${_xtensa_ld_name} in Zephyr SDK. "
+      "Install Zephyr SDK with xtensa-${XTENSA_TOOLCHAIN_TARGET}_zephyr-elf "
+      "and set ZEPHYR_SDK_INSTALL_DIR.")
+  endif()
+
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -nostartfiles -nodefaultlibs --ld-path=${_xtensa_sdk_ld}" CACHE STRING "" FORCE)
 
   # Override compiler_set_linker_properties to use compiler-rt builtins
   function(compiler_set_linker_properties)
-    set(_clang_rt_dir "${LLVM_TOOLCHAIN_PATH}/lib/clang/23/lib/xtensa-unknown-unknown-elf")
+    set(_clang_resource_dir "")
+    execute_process(
+      COMMAND "${CMAKE_C_COMPILER}" --target=xtensa-zephyr-unknown-elf -print-resource-dir
+      OUTPUT_VARIABLE _clang_resource_dir
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _clang_res_rc
+      ERROR_QUIET
+    )
+    if(NOT _clang_res_rc EQUAL 0 OR NOT EXISTS "${_clang_resource_dir}")
+      get_filename_component(_clang_bin_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+      get_filename_component(_clang_prefix "${_clang_bin_dir}" DIRECTORY)
+      file(GLOB _clang_res_candidates LIST_DIRECTORIES true "${_clang_prefix}/lib/clang/*")
+      list(SORT _clang_res_candidates COMPARE NATURAL ORDER DESCENDING)
+      foreach(_res IN LISTS _clang_res_candidates)
+        if(IS_DIRECTORY "${_res}" AND NOT IS_SYMLINK "${_res}")
+          set(_clang_resource_dir "${_res}")
+          break()
+        endif()
+      endforeach()
+    endif()
+    if(EXISTS "${_clang_resource_dir}/lib/xtensa-zephyr-unknown-elf/libclang_rt.builtins.a")
+      set(_clang_rt_dir "${_clang_resource_dir}/lib/xtensa-zephyr-unknown-elf")
+    else()
+      set(_clang_rt_dir "${_clang_resource_dir}/lib/xtensa-unknown-unknown-elf")
+    endif()
     set_linker_property(PROPERTY lib_include_dir "-L\"${_clang_rt_dir}\"")
     set_linker_property(PROPERTY rt_library "-lclang_rt.builtins")
   endfunction()
@@ -183,16 +248,18 @@ elseif("${ARCH}" STREQUAL "xtensa")
   #    relocation in read-only section")
   # 2. Links with GCC + -mtext-section-literals (fixes "l32r literal placed
   #    after use" errors from section ordering)
+  # 3. Strips X flag from .rodata in the output .so (prevents llext_link_helper.py
+  #    from misclassifying .rodata as executable)
   set(LLEXT_LINK_WRAPPER "${CMAKE_CURRENT_LIST_DIR}/llext-link-wrapper.sh")
-  set(XTENSA_CROSS_PREFIX "${TOOLCHAIN_HOME}llvm-")
+  set(XTENSA_CROSS_PREFIX "${_xtensa_sdk_bin}/xtensa-${XTENSA_TOOLCHAIN_TARGET}_zephyr-elf-" CACHE STRING "Xtensa cross compile prefix" FORCE)
   set(CMAKE_C_CREATE_SHARED_LIBRARY
-   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> -fuse-ld=lld <CMAKE_SHARED_LIBRARY_CREATE_C_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
+   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> <CMAKE_SHARED_LIBRARY_CREATE_C_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
   set(CMAKE_CXX_CREATE_SHARED_LIBRARY
-   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> -fuse-ld=lld <CMAKE_SHARED_LIBRARY_CREATE_CXX_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
+   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> <CMAKE_SHARED_LIBRARY_CREATE_CXX_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
   set(CMAKE_C_CREATE_SHARED_MODULE
-   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> -fuse-ld=lld <CMAKE_SHARED_MODULE_CREATE_C_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
+   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> <CMAKE_SHARED_MODULE_CREATE_C_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
   set(CMAKE_CXX_CREATE_SHARED_MODULE
-   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> -fuse-ld=lld <CMAKE_SHARED_MODULE_CREATE_CXX_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
+   "${LLEXT_LINK_WRAPPER} ${XTENSA_CROSS_PREFIX} <LINK_FLAGS> <CMAKE_SHARED_MODULE_CREATE_CXX_FLAGS> <SONAME_FLAG><TARGET_SONAME> -o <TARGET> <OBJECTS> <LINK_LIBRARIES>" CACHE STRING "" FORCE)
 
   # Disable ccache for link steps — ccache can't properly handle our
   # wrapper script (it caches/eats the output).
