@@ -1,0 +1,6 @@
+board:
+  name: esp32s3_cam_ov5640
+  full_name: Waveshare ESP32-S3-CAM-OV5640
+  vendor: waveshare
+  socs:
+  - name: esp32s3

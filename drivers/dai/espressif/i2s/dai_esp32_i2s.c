@@ -40,8 +40,36 @@ struct dai_esp32_i2s_config {
 	uint32_t irq;
 	uint32_t dai_index;
 	uint32_t fifo_depth;
+	int mclk_pin;
+	int bclk_pin;
+	int ws_pin;
+	int dout_pin;
+	int din_pin;
+	uint32_t mclk_multiple;
 	const struct pinctrl_dev_config *pincfg;
 };
+
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+static void esp32s3_cfg_gpio_pin(int pin, bool output)
+{
+	if (pin < 0) {
+		return;
+	}
+	GPIO.func_out_sel_cfg[pin].func_sel = SIG_GPIO_OUT_IDX;
+	GPIO.func_out_sel_cfg[pin].oen_sel = 1;
+	GPIO.func_out_sel_cfg[pin].oen_inv_sel = 0;
+	GPIO.pin[pin].pad_driver = 0;
+	esp_rom_gpio_pad_unhold(pin);
+	esp_rom_gpio_pad_select_gpio(pin);
+	PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[pin]);
+	esp_rom_gpio_pad_set_drv(pin, 3);
+	if (output) {
+		gpio_ll_output_enable(&GPIO, pin);
+	} else {
+		gpio_ll_output_disable(&GPIO, pin);
+	}
+}
+#endif
 
 struct dai_esp32_i2s_data {
 	struct dai_config cfg;
@@ -221,6 +249,9 @@ static int dai_esp32_i2s_config_set(const struct device *dev,
 	uint32_t bclk = (data->sample_rate ? data->sample_rate : 48000) * 2 * slot_bits;
 	/* ESP32 hardware requires bclk_div >= 8 in slave mode for internal oversampling */
 	uint32_t bclk_div = data->is_slave ? 8 : 2;
+	if (!data->is_slave && dev_cfg->mclk_multiple >= 2 * slot_bits) {
+		bclk_div = dev_cfg->mclk_multiple / (2 * slot_bits);
+	}
 	uint32_t mclk = bclk * bclk_div;
 
 	/* Calculate fractional divider for XTAL (40 MHz) */
@@ -318,36 +349,27 @@ static int dai_esp32_i2s_config_set(const struct device *dev,
 
 		LOG_INF("DAI I2S set to SLAVE mode on ESP32-C6 (BCLK:G18, WS:G19, DIN:G21, DOUT:G20)");
 #elif defined(CONFIG_SOC_SERIES_ESP32S3)
-		/* ESP32-S3 Slave GPIO Matrix:
-		 * BCLK In: GPIO 18 (D9)  -> I2S0I_BCK_IN_IDX (26) & I2S0O_BCK_IN_IDX (22)
-		 * WS In:   GPIO 21 (D10) -> I2S0I_WS_IN_IDX (27) & I2S0O_WS_IN_IDX (24)
-		 * DIN In:  GPIO 8  (D5)  -> I2S0I_SD_IN_IDX (25)
-		 * DOUT Out:GPIO 7  (D4)  <- I2S0O_SD_OUT_IDX (25)
-		 */
-		const uint8_t s3_pins[] = {18, 21, 7, 8};
-		for (int i = 0; i < 4; i++) {
-			uint8_t p = s3_pins[i];
-			GPIO.func_out_sel_cfg[p].func_sel = SIG_GPIO_OUT_IDX;
-			GPIO.func_out_sel_cfg[p].oen_sel = 1;
-			GPIO.func_out_sel_cfg[p].oen_inv_sel = 0;
-			GPIO.pin[p].pad_driver = 0;
-			esp_rom_gpio_pad_unhold(p);
-			esp_rom_gpio_pad_select_gpio(p);
-			PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[p]);
-			esp_rom_gpio_pad_set_drv(p, 3);
-		}
-		GPIO.enable_w1tc = (1 << 18) | (1 << 21) | (1 << 8);
-		GPIO.enable_w1ts = (1 << 7);
+		/* ESP32-S3 Slave GPIO Matrix (falls back to Nano ESP32-S3 defaults if unset) */
+		const int bclk_pin = (dev_cfg->bclk_pin >= 0) ? dev_cfg->bclk_pin : 18;
+		const int ws_pin   = (dev_cfg->ws_pin >= 0)   ? dev_cfg->ws_pin   : 21;
+		const int dout_pin = (dev_cfg->dout_pin >= 0) ? dev_cfg->dout_pin : 7;
+		const int din_pin  = (dev_cfg->din_pin >= 0)  ? dev_cfg->din_pin  : 8;
 
-		esp_rom_gpio_connect_in_signal(18, I2S0I_BCK_IN_IDX, false);
-		esp_rom_gpio_connect_in_signal(18, I2S0O_BCK_IN_IDX, false);
-		esp_rom_gpio_connect_in_signal(21, I2S0I_WS_IN_IDX, false);
-		esp_rom_gpio_connect_in_signal(21, I2S0O_WS_IN_IDX, false);
-		esp_rom_gpio_connect_in_signal(8, I2S0I_SD_IN_IDX, false);
-		esp_rom_gpio_connect_out_signal(7, I2S0O_SD_OUT_IDX, false, false);
-		GPIO.func_out_sel_cfg[7].func_sel = I2S0O_SD_OUT_IDX;
+		esp32s3_cfg_gpio_pin(bclk_pin, false);
+		esp32s3_cfg_gpio_pin(ws_pin, false);
+		esp32s3_cfg_gpio_pin(din_pin, false);
+		esp32s3_cfg_gpio_pin(dout_pin, true);
 
-		LOG_INF("DAI I2S set to SLAVE mode on ESP32-S3 (BCLK:G18/D9, WS:G21/D10, DIN:G8/D5, DOUT:G7/D4)");
+		esp_rom_gpio_connect_in_signal(bclk_pin, I2S0I_BCK_IN_IDX, false);
+		esp_rom_gpio_connect_in_signal(bclk_pin, I2S0O_BCK_IN_IDX, false);
+		esp_rom_gpio_connect_in_signal(ws_pin, I2S0I_WS_IN_IDX, false);
+		esp_rom_gpio_connect_in_signal(ws_pin, I2S0O_WS_IN_IDX, false);
+		esp_rom_gpio_connect_in_signal(din_pin, I2S0I_SD_IN_IDX, false);
+		esp_rom_gpio_connect_out_signal(dout_pin, I2S0O_SD_OUT_IDX, false, false);
+		GPIO.func_out_sel_cfg[dout_pin].func_sel = I2S0O_SD_OUT_IDX;
+
+		LOG_INF("DAI I2S set to SLAVE mode on ESP32-S3 (BCLK:G%d, WS:G%d, DIN:G%d, DOUT:G%d)",
+			bclk_pin, ws_pin, din_pin, dout_pin);
 #else
 		/* Slave GPIO Matrix:
 		 * BCLK In: GPIO 21 (Pin 11) -> I2S0_I_BCK_PAD_IN_IDX (29) & I2S0_O_BCK_PAD_IN_IDX (25)
@@ -478,47 +500,46 @@ static int dai_esp32_i2s_config_set(const struct device *dev,
 
 		LOG_INF("DAI I2S set to MASTER mode on ESP32-C6 (BCLK:G18, WS:G19, DOUT:G20, DIN:G21)");
 #elif defined(CONFIG_SOC_SERIES_ESP32S3)
-		/* ESP32-S3 Master GPIO Matrix:
-		 * BCLK Out: GPIO 18 (D9)  <- I2S0O_BCK_OUT_IDX (22) & connects internal I2S0I_BCK_IN_IDX (26)
-		 * WS Out:   GPIO 21 (D10) <- I2S0O_WS_OUT_IDX (24) & connects internal I2S0I_WS_IN_IDX (27)
-		 * DOUT Out: GPIO 7  (D4)  <- I2S0O_SD_OUT_IDX (25)
-		 * DIN In:   GPIO 8  (D5)  -> I2S0I_SD_IN_IDX (25)
-		 */
-		const uint8_t s3_pins[] = {18, 21, 7, 8};
-		for (int i = 0; i < 4; i++) {
-			uint8_t p = s3_pins[i];
-			GPIO.func_out_sel_cfg[p].func_sel = SIG_GPIO_OUT_IDX;
-			GPIO.func_out_sel_cfg[p].oen_sel = 1;
-			GPIO.func_out_sel_cfg[p].oen_inv_sel = 0;
-			GPIO.pin[p].pad_driver = 0;
-			esp_rom_gpio_pad_unhold(p);
-			esp_rom_gpio_pad_select_gpio(p);
-			PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[p]);
-			esp_rom_gpio_pad_set_drv(p, 3);
+		/* ESP32-S3 Master GPIO Matrix (falls back to Nano ESP32-S3 defaults if unset) */
+		const int mclk_pin = dev_cfg->mclk_pin;
+		const int bclk_pin = (dev_cfg->bclk_pin >= 0) ? dev_cfg->bclk_pin : 18;
+		const int ws_pin   = (dev_cfg->ws_pin >= 0)   ? dev_cfg->ws_pin   : 21;
+		const int dout_pin = (dev_cfg->dout_pin >= 0) ? dev_cfg->dout_pin : 7;
+		const int din_pin  = (dev_cfg->din_pin >= 0)  ? dev_cfg->din_pin  : 8;
+
+		esp32s3_cfg_gpio_pin(bclk_pin, true);
+		esp32s3_cfg_gpio_pin(ws_pin, true);
+		esp32s3_cfg_gpio_pin(dout_pin, true);
+		esp32s3_cfg_gpio_pin(din_pin, false);
+		if (mclk_pin >= 0) {
+			esp32s3_cfg_gpio_pin(mclk_pin, true);
 		}
 
 		I2S0.tx_conf.tx_slave_mod = 0;
 		I2S0.rx_conf.rx_slave_mod = 0;
 		I2S0.tx_conf.sig_loopback = 0;
 
-		esp_rom_gpio_connect_out_signal(18, I2S0O_BCK_OUT_IDX, false, false);
-		esp_rom_gpio_connect_in_signal(18, I2S0I_BCK_IN_IDX, false);
-		GPIO.func_out_sel_cfg[18].func_sel = I2S0O_BCK_OUT_IDX;
+		if (mclk_pin >= 0) {
+			esp_rom_gpio_connect_out_signal(mclk_pin, I2S0_MCLK_OUT_IDX, false, false);
+			GPIO.func_out_sel_cfg[mclk_pin].func_sel = I2S0_MCLK_OUT_IDX;
+		}
 
-		esp_rom_gpio_connect_out_signal(21, I2S0O_WS_OUT_IDX, false, false);
-		esp_rom_gpio_connect_in_signal(21, I2S0I_WS_IN_IDX, false);
-		GPIO.func_out_sel_cfg[21].func_sel = I2S0O_WS_OUT_IDX;
+		esp_rom_gpio_connect_out_signal(bclk_pin, I2S0O_BCK_OUT_IDX, false, false);
+		esp_rom_gpio_connect_in_signal(bclk_pin, I2S0I_BCK_IN_IDX, false);
+		GPIO.func_out_sel_cfg[bclk_pin].func_sel = I2S0O_BCK_OUT_IDX;
 
-		esp_rom_gpio_connect_out_signal(7, I2S0O_SD_OUT_IDX, false, false);
-		GPIO.func_out_sel_cfg[7].func_sel = I2S0O_SD_OUT_IDX;
+		esp_rom_gpio_connect_out_signal(ws_pin, I2S0O_WS_OUT_IDX, false, false);
+		esp_rom_gpio_connect_in_signal(ws_pin, I2S0I_WS_IN_IDX, false);
+		GPIO.func_out_sel_cfg[ws_pin].func_sel = I2S0O_WS_OUT_IDX;
 
-		esp_rom_gpio_connect_in_signal(8, I2S0I_SD_IN_IDX, false);
-		GPIO.func_out_sel_cfg[8].func_sel = SIG_GPIO_OUT_IDX;
+		esp_rom_gpio_connect_out_signal(dout_pin, I2S0O_SD_OUT_IDX, false, false);
+		GPIO.func_out_sel_cfg[dout_pin].func_sel = I2S0O_SD_OUT_IDX;
 
-		GPIO.enable_w1ts = (1 << 18) | (1 << 21) | (1 << 7);
-		GPIO.enable_w1tc = (1 << 8);
+		esp_rom_gpio_connect_in_signal(din_pin, I2S0I_SD_IN_IDX, false);
+		GPIO.func_out_sel_cfg[din_pin].func_sel = SIG_GPIO_OUT_IDX;
 
-		LOG_INF("DAI I2S set to MASTER mode on ESP32-S3 (BCLK:G18/D9, WS:G21/D10, DOUT:G7/D4, DIN:G8/D5)");
+		LOG_INF("DAI I2S set to MASTER mode on ESP32-S3 (MCLK:G%d, BCLK:G%d, WS:G%d, DOUT:G%d, DIN:G%d)",
+			mclk_pin, bclk_pin, ws_pin, dout_pin, din_pin);
 #else
 		/* Master Mode: Drive BCLK (GPIO 21), WS (GPIO 22), DOUT (both GPIO 20 and GPIO 23), DIN (GPIO 23/20) */
 		uint8_t mac[6] = {0};
@@ -641,6 +662,7 @@ static int dai_esp32_i2s_trigger(const struct device *dev,
 				 enum dai_dir dir,
 				 enum dai_trigger_cmd cmd)
 {
+	const struct dai_esp32_i2s_config *dev_cfg = dev->config;
 	struct dai_esp32_i2s_data *data = dev->data;
 	k_spinlock_key_t key = k_spin_lock(&data->lock);
 
@@ -673,7 +695,7 @@ static int dai_esp32_i2s_trigger(const struct device *dev,
 
 			if (data->is_slave) {
 #if defined(CONFIG_SOC_SERIES_ESP32S3)
-				const int ws_pin = 21;
+				const int ws_pin = (dev_cfg->ws_pin >= 0) ? dev_cfg->ws_pin : 21;
 #elif defined(CONFIG_SOC_SERIES_ESP32C6)
 				const int ws_pin = 19;
 #elif defined(CONFIG_SOC_SERIES_ESP32P4)
@@ -737,7 +759,7 @@ static int dai_esp32_i2s_trigger(const struct device *dev,
 				 * and rx_start is asserted.
 				 */
 #if defined(CONFIG_SOC_SERIES_ESP32S3)
-				const int ws_pin = 21;
+				const int ws_pin = (dev_cfg->ws_pin >= 0) ? dev_cfg->ws_pin : 21;
 #elif defined(CONFIG_SOC_SERIES_ESP32C6)
 				const int ws_pin = 19;
 #elif defined(CONFIG_SOC_SERIES_ESP32P4)
@@ -800,8 +822,11 @@ static int dai_esp32_i2s_trigger(const struct device *dev,
 			LOG_INF("[DAI STOP] tx_start=%u",
 				(unsigned int)I2S0.tx_conf.tx_start);
 #endif
-			I2S0.tx_conf.tx_start = 0;
-			I2S0.tx_conf.tx_update = 1;
+			/* In master mode, keep TX clock running while RX capture is active */
+			if (data->is_slave || data->rx_state != DAI_STATE_RUNNING) {
+				I2S0.tx_conf.tx_start = 0;
+				I2S0.tx_conf.tx_update = 1;
+			}
 			data->tx_state = DAI_STATE_READY;
 		}
 		if (dir == DAI_DIR_RX || dir == DAI_DIR_BOTH) {
@@ -891,6 +916,12 @@ static int dai_esp32_i2s_init(const struct device *dev)
 		.irq = DT_INST_IRQN(inst),							\
 		.dai_index = DT_INST_PROP_OR(inst, dai_index, 0),				\
 		.fifo_depth = DT_INST_PROP_OR(inst, fifo_depth, 32),				\
+		.mclk_pin = DT_INST_PROP_OR(inst, mclk_pin, -1),				\
+		.bclk_pin = DT_INST_PROP_OR(inst, bclk_pin, -1),				\
+		.ws_pin = DT_INST_PROP_OR(inst, ws_pin, -1),					\
+		.dout_pin = DT_INST_PROP_OR(inst, dout_pin, -1),				\
+		.din_pin = DT_INST_PROP_OR(inst, din_pin, -1),					\
+		.mclk_multiple = DT_INST_PROP_OR(inst, mclk_multiple, 0),			\
 		.pincfg = PINCTRL_DT_INST_DEV_CONFIG_GET(inst),					\
 	};											\
 												\

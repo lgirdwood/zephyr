@@ -34,3 +34,33 @@ properties:
     type: int
     default: 32
     description: Depth of the I2S FIFO in 32-bit words.
+
+  mclk-pin:
+    type: int
+    default: -1
+    description: Optional GPIO number for I2S0 MCLK output (-1 if unused).
+
+  bclk-pin:
+    type: int
+    default: -1
+    description: Optional GPIO number for I2S0 BCLK (-1 uses SoC default).
+
+  ws-pin:
+    type: int
+    default: -1
+    description: Optional GPIO number for I2S0 WS/LRCK (-1 uses SoC default).
+
+  dout-pin:
+    type: int
+    default: -1
+    description: Optional GPIO number for I2S0 DOUT (-1 uses SoC default).
+
+  din-pin:
+    type: int
+    default: -1
+    description: Optional GPIO number for I2S0 DIN (-1 uses SoC default).
+
+  mclk-multiple:
+    type: int
+    default: 0
+    description: Optional MCLK-to-sample-rate multiplier in master mode (e.g. 256).

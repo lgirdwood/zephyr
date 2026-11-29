@@ -1,0 +1,7 @@
+identifier: esp32s3_cam_ov5640/esp32s3/appcpu
+name: Waveshare ESP32-S3-CAM-OV5640 APPCPU
+type: mcu
+arch: xtensa
+toolchain:
+  - zephyr
+vendor: waveshare

@@ -1,0 +1,13 @@
+identifier: esp32s3_cam_ov5640/esp32s3/procpu
+name: Waveshare ESP32-S3-CAM-OV5640 PROCPU
+type: mcu
+arch: xtensa
+toolchain:
+  - zephyr
+supported:
+  - gpio
+  - i2c
+  - i2s
+  - usb_device
+  - dma
+vendor: waveshare
