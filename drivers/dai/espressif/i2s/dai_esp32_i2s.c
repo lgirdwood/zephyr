@@ -282,14 +282,31 @@ static int dai_esp32_i2s_config_set(const struct device *dev,
 
 	/* Set MCLK dividers with hardware workaround for BOTH TX and RX */
 	i2s_ll_tx_set_raw_clk_div(&I2S0, div_int, div_x, div_y, div_z, div_yn1);
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+	/*
+	 * On ESP32-S3 full-duplex master mode, RX operates in slave mode
+	 * sharing TX's BCLK/WS via sig_loopback (MCLK is bound to TX).
+	 * Drive RX's internal oversampling clock from a clean integer divider
+	 * (20 MHz = 40 MHz / 2, >13x BCLK at 48 kHz) with zero fractional jitter.
+	 */
+	uint32_t rx_bclk_div = (!data->is_slave && bclk_div < 8) ? 8 : bclk_div;
+	if (!data->is_slave) {
+		uint32_t rx_div_int = (sclk / 2U >= bclk * 8U) ? 2U : 1U;
+		i2s_ll_rx_set_raw_clk_div(&I2S0, rx_div_int, 0, 1, 0, 0);
+	} else {
+		i2s_ll_rx_set_raw_clk_div(&I2S0, div_int, div_x, div_y, div_z, div_yn1);
+	}
+#else
+	uint32_t rx_bclk_div = bclk_div;
 	i2s_ll_rx_set_raw_clk_div(&I2S0, div_int, div_x, div_y, div_z, div_yn1);
+#endif
 
 #if defined(CONFIG_SOC_SERIES_ESP32P4)
 	I2S0.tx_conf.tx_bck_div_num = bclk_div - 1;
-	I2S0.rx_conf.rx_bck_div_num = bclk_div - 1;
+	I2S0.rx_conf.rx_bck_div_num = rx_bclk_div - 1;
 #elif defined(CONFIG_SOC_SERIES_ESP32C6) || defined(CONFIG_SOC_SERIES_ESP32S3)
 	I2S0.tx_conf1.tx_bck_div_num = bclk_div - 1;
-	I2S0.rx_conf1.rx_bck_div_num = bclk_div - 1;
+	I2S0.rx_conf1.rx_bck_div_num = rx_bclk_div - 1;
 #endif
 	I2S0.tx_conf.tx_stop_en = 0;
 
@@ -515,9 +532,15 @@ static int dai_esp32_i2s_config_set(const struct device *dev,
 			esp32s3_cfg_gpio_pin(mclk_pin, true);
 		}
 
+		/*
+		 * Full-duplex master mode on ESP32-S3: TX is master driving
+		 * MCLK/BCLK/WS; RX runs as slave sharing TX's BCLK & WS
+		 * internally via sig_loopback so RX stays bit- and word-locked
+		 * to TX regardless of when RX starts.
+		 */
 		I2S0.tx_conf.tx_slave_mod = 0;
-		I2S0.rx_conf.rx_slave_mod = 0;
-		I2S0.tx_conf.sig_loopback = 0;
+		I2S0.rx_conf.rx_slave_mod = 1;
+		I2S0.tx_conf.sig_loopback = 1;
 
 		if (mclk_pin >= 0) {
 			esp_rom_gpio_connect_out_signal(mclk_pin, I2S0_MCLK_OUT_IDX, false, false);
@@ -677,7 +700,26 @@ static int dai_esp32_i2s_trigger(const struct device *dev,
 	case DAI_TRIGGER_PREPARE:
 	case DAI_TRIGGER_RESET:
 	case DAI_TRIGGER_DRAIN:
+		break;
 	case DAI_TRIGGER_PRE_START:
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+		/*
+		 * Reset RX and its AFIFO BEFORE SOF starts GDMA RX so GDMA never
+		 * latches stale halfwords or reset glitches into descriptor 0.
+		 */
+		if (dir == DAI_DIR_RX || dir == DAI_DIR_BOTH) {
+			I2S0.rx_conf.rx_start = 0;
+			I2S0.rx_conf.rx_reset = 1;
+			I2S0.rx_conf.rx_reset = 0;
+			I2S0.rx_conf.rx_fifo_reset = 1;
+			I2S0.rx_conf.rx_fifo_reset = 0;
+			I2S0.rx_conf.rx_update = 1;
+			int t_pre = 1000;
+			while (I2S0.rx_conf.rx_update && --t_pre > 0) {
+				k_busy_wait(1);
+			}
+		}
+#endif
 		break;
 	case DAI_TRIGGER_START:
 		if (dir == DAI_DIR_TX || dir == DAI_DIR_BOTH) {
@@ -735,6 +777,42 @@ static int dai_esp32_i2s_trigger(const struct device *dev,
 #endif
 		}
 		if (dir == DAI_DIR_RX || dir == DAI_DIR_BOTH) {
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+			if (!data->is_slave) {
+				/*
+				 * RX and its AFIFO were already reset cleanly in DAI_TRIGGER_PRE_START
+				 * BEFORE SOF started GDMA RX (no reset glitches into live GDMA).
+				 * Ensure TX BCLK/WS are running, then assert rx_start=1 at the
+				 * deterministic WS phase.
+				 */
+				if (!I2S0.tx_conf.tx_start) {
+					I2S0.tx_conf.tx_start = 1;
+					I2S0.tx_conf.tx_update = 1;
+					int timeout_tx2 = 1000;
+					while (I2S0.tx_conf.tx_update && --timeout_tx2 > 0) {
+						k_busy_wait(1);
+					}
+				}
+				const int ws_pin = (dev_cfg->ws_pin >= 0) ? dev_cfg->ws_pin : 21;
+				int t = 10000;
+				while (gpio_ll_get_level(&GPIO, ws_pin) && --t > 0) {
+				}
+				if (t > 0) {
+					t = 10000;
+					while (!gpio_ll_get_level(&GPIO, ws_pin) && --t > 0) {
+					}
+				}
+				k_busy_wait(6);
+				I2S0.rx_conf.rx_start = 1;
+				data->rx_state = DAI_STATE_RUNNING;
+				LOG_INF("[DAI RX START] rx_start=%u, rx_upd=%u, rx_slave_mod=%u, rx_eof=%u",
+					(unsigned int)I2S0.rx_conf.rx_start,
+					(unsigned int)I2S0.rx_conf.rx_update,
+					(unsigned int)I2S0.rx_conf.rx_slave_mod,
+					(unsigned int)I2S0.rx_eof_num.rx_eof_num);
+				break;
+			}
+#endif
 			if (!I2S0.rx_conf.rx_start) {
 				I2S0.rx_conf.rx_reset = 1;
 				I2S0.rx_conf.rx_reset = 0;
@@ -784,6 +862,10 @@ static int dai_esp32_i2s_trigger(const struct device *dev,
 				if (!I2S0.tx_conf.tx_start) {
 					I2S0.tx_conf.tx_start = 1;
 					I2S0.tx_conf.tx_update = 1;
+					int timeout_tx2 = 1000;
+					while (I2S0.tx_conf.tx_update && --timeout_tx2 > 0) {
+						k_busy_wait(1);
+					}
 				}
 			}
 
