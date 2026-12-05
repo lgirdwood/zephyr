@@ -823,9 +823,13 @@ static int dma_esp32_config_rx(const struct device *dev, struct dma_esp32_channe
 
 	dma_channel->burst_length = config_dma->dest_burst_length;
 
+	bool is_circular = false;
 	struct dma_block_config *head = config_dma->head_block;
 	for (struct dma_block_config *block = head; block != NULL;
 	     block = (block->next_block != head) ? block->next_block : NULL) {
+		if (block->next_block == head) {
+			is_circular = true;
+		}
 		burst_length =
 			dma_esp32_rx_burst(burst_length, block->dest_address, block->block_size);
 	}
@@ -833,8 +837,14 @@ static int dma_esp32_config_rx(const struct device *dev, struct dma_esp32_channe
 	dma_esp32_set_burst(data, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX, burst_length,
 			    config->sram_alignment >= 4);
 
-	gdma_hal_set_strategy(&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX, true,
-			      false, false);
+	/*
+	 * For continuous circular audio rings, disable GDMA RX owner checking so
+	 * transient CPU stalls (logging/I2C/USB) never trigger IN_DSCR_ERR and halt
+	 * GDMA while I2S0 RX keeps running (which overflows I2S RX AFIFO and slips
+	 * 16-bit L/R channel alignment mid-stream).
+	 */
+	gdma_hal_set_strategy(&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
+			      !is_circular, false, false);
 	gdma_hal_set_priority(&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX,
 			      config_dma->channel_priority);
 
@@ -1301,16 +1311,11 @@ static int dma_esp32_reload(const struct device *dev, uint32_t channel, uint32_t
 		uint32_t num = dma_channel->num_descs ? dma_channel->num_descs : CONFIG_DMA_ESP32_MAX_DESCRIPTOR_NUM;
 		uint32_t period_size = dma_channel->desc_list[0].dw0.size ? dma_channel->desc_list[0].dw0.size : 192;
 		uint32_t periods = size / period_size;
-		if (dma_channel->dir == DMA_RX && periods > 0) {
-			for (uint32_t p = 0; p < periods; p++) {
-				uint32_t idx = (dma_channel->ring_tail + p) % num;
-				dma_channel->desc_list[idx].dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
-				dma_channel->desc_list[idx].dw0.size = period_size;
-				dma_channel->desc_list[idx].dw0.length = 0;
-				sys_cache_data_flush_range(&dma_channel->desc_list[idx], sizeof(esp_dma_desc_t));
-			}
-			gdma_hal_append(&data->hal, dma_channel->channel_id, GDMA_CHANNEL_DIRECTION_RX);
-		}
+		/*
+		 * Circular RX descriptors run continuously with in_check_owner=0, so
+		 * GDMA never stops and never modifies dw0.size/buffer/next; avoid
+		 * racing CPU read-modify-writes against live GDMA dw0 writebacks.
+		 */
 		dma_channel->ring_tail = (dma_channel->ring_tail + periods) % num;
 		return 0;
 	}
